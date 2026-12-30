@@ -147,14 +147,16 @@ namespace QuickTranslate
 
         public static string Detect(string t)
         {
-            int cjk = 0, kana = 0, vi = 0, letters = 0;
+            int cjk = 0, kana = 0, ko = 0, vi = 0, letters = 0;
             foreach (char ch in t)
             {
                 if (ch >= 0x4E00 && ch <= 0x9FFF) cjk++;
                 else if (ch >= 0x3040 && ch <= 0x30FF) kana++;
+                else if ((ch >= 0xAC00 && ch <= 0xD7A3) || (ch >= 0x1100 && ch <= 0x11FF)) ko++;
                 else if (VN.IndexOf(char.ToLowerInvariant(ch)) >= 0) vi++;
                 if (char.IsLetter(ch)) letters++;
             }
+            if (ko > 0) return "ko";
             if (kana > 0) return "ja";
             if (cjk > 0 && cjk * 2 >= letters) return "zh";
             if (vi > 0) return "vi";
@@ -165,7 +167,8 @@ namespace QuickTranslate
         {
             return (detected == "zh" && l.Code.StartsWith("zh")) ||
                    (detected == "vi" && l.Code == "vi") ||
-                   (detected == "ja" && l.Code == "ja");
+                   (detected == "ja" && l.Code == "ja") ||
+                   (detected == "ko" && l.Code == "ko");
         }
 
         public static string Cut(string s, int n) { return s.Length <= n ? s : s.Substring(0, n) + "..."; }
@@ -233,6 +236,7 @@ namespace QuickTranslate
             req.Method = method;
             req.Timeout = 60000;
             req.ReadWriteTimeout = 60000;
+            req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
             req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
             if (headers != null) foreach (var kv in headers) req.Headers[kv.Key] = kv.Value;
             if (body != null)
@@ -256,8 +260,11 @@ namespace QuickTranslate
                 if (hr != null) code = (int)hr.StatusCode;
                 if (ex.Response != null)
                 {
-                    try { using (var sr = new StreamReader(ex.Response.GetResponseStream(), Encoding.UTF8)) detail = sr.ReadToEnd(); }
-                    catch { }
+                    using (WebResponse errResp = ex.Response)
+                    {
+                        try { using (var sr = new StreamReader(errResp.GetResponseStream(), Encoding.UTF8)) detail = sr.ReadToEnd(); }
+                        catch { }
+                    }
                 }
                 string msg = ex.Message;
                 if (code == 429)
@@ -532,6 +539,10 @@ namespace QuickTranslate
             return null;
         }
 
+        static readonly string[] KeepFormats = new string[] {
+            DataFormats.UnicodeText, DataFormats.Text, DataFormats.FileDrop, DataFormats.Bitmap
+        };
+
         static List<KeyValuePair<string, object>> ClipSave()
         {
             var list = new List<KeyValuePair<string, object>>();
@@ -539,14 +550,14 @@ namespace QuickTranslate
             {
                 IDataObject d = Clipboard.GetDataObject();
                 if (d == null) return list;
-                foreach (string f in d.GetFormats(false))
+                foreach (string f in KeepFormats)
                 {
+                    if (!d.GetDataPresent(f, false)) continue;
                     try
                     {
                         object o = d.GetData(f, false);
-                        MemoryStream ms = o as MemoryStream;
-                        if (ms != null) list.Add(new KeyValuePair<string, object>(f, ms.ToArray()));
-                        else if (o is string || o is string[] || o is Bitmap) list.Add(new KeyValuePair<string, object>(f, o));
+                        if (o is string || o is string[] || o is Bitmap)
+                            list.Add(new KeyValuePair<string, object>(f, o));
                     }
                     catch { }
                 }
@@ -819,23 +830,8 @@ namespace QuickTranslate
             Color bgc = Theme.Bg;
             if (hover == HCOPY) { bgc = Theme.Hover; using (GraphicsPath p = Gfx.RR(copyR, 8)) using (var b = new SolidBrush(bgc)) g.FillPath(b, p); }
             int cx = copyR.X + copyR.Width / 2, cy = copyR.Y + copyR.Height / 2;
-            if (Copied)
-            {
-                using (Pen pen = Gfx.Stroke(Theme.Accent, 2f)) g.DrawLines(pen, new Point[] { new Point(cx - 5, cy), new Point(cx - 1, cy + 4), new Point(cx + 6, cy - 4) });
-            }
-            else
-            {
-                Color ic = hover == HCOPY ? Theme.Fg : Theme.Sub;
-                using (Pen pen = Gfx.Stroke(ic, 1.5f))
-                {
-                    using (GraphicsPath back = Gfx.RR(new Rectangle(cx - 6, cy - 7, 10, 12), 2)) g.DrawPath(pen, back);
-                    using (GraphicsPath front = Gfx.RR(new Rectangle(cx - 2, cy - 3, 10, 12), 2))
-                    {
-                        using (var b = new SolidBrush(bgc)) g.FillPath(b, front);
-                        g.DrawPath(pen, front);
-                    }
-                }
-            }
+            if (Copied) Gfx.DrawCheck(g, cx, cy, Theme.Accent);
+            else Gfx.DrawCopy(g, cx, cy, hover == HCOPY ? Theme.Fg : Theme.Sub, bgc);
             // nut dong
             if (hover == HCLOSE) using (GraphicsPath p = Gfx.RR(closeR, 8)) using (var b = new SolidBrush(Theme.Hover)) g.FillPath(b, p);
             int dx = closeR.X + closeR.Width / 2, dy = closeR.Y + closeR.Height / 2;
@@ -910,12 +906,14 @@ try {
             string text;
             if (Cfg.S.OcrEngine != "windows" && ai != null)
             {
-                try { text = Translator.OcrAi(ai, ToPng(Fit(img, 2000, false))); return Clean(text); }
+                Bitmap prep = Fit(img, 2000, false);
+                try { text = Translator.OcrAi(ai, ToPng(prep)); return Clean(text); }
                 catch (Exception ex)
                 {
                     try { return Clean(OcrWindows(img)); }
                     catch (Exception ex2) { throw new Exception("AI: " + Util.Cut(ex.Message, 160) + "\nWindows OCR: " + Util.Cut(ex2.Message, 160)); }
                 }
+                finally { if (!ReferenceEquals(prep, img)) prep.Dispose(); }
             }
             return Clean(OcrWindows(img));
         }
@@ -971,7 +969,8 @@ try {
             try
             {
                 Bitmap prep = Fit(img, 4000, true);
-                File.WriteAllBytes(png, ToPng(prep));
+                try { File.WriteAllBytes(png, ToPng(prep)); }
+                finally { if (!ReferenceEquals(prep, img)) prep.Dispose(); }
                 File.WriteAllText(ps1, PsScript, new UTF8Encoding(true));
                 var psi = new ProcessStartInfo("powershell.exe",
                     "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + ps1 + "\" -Path \"" + png + "\"");
@@ -1118,14 +1117,17 @@ try {
             ThreadPool.QueueUserWorkItem(delegate
             {
                 string err = null;
+                var fetch = new Func<string, Pcm>(delegate(string c) { return Mp3ToPcm(Download(c, lang)); });
+                IAsyncResult next = null;
                 try
                 {
                     List<string> chunks = Split(text, 180);
-                    var fetch = new Func<string, Pcm>(delegate(string c) { return Mp3ToPcm(Download(c, lang)); });
-                    IAsyncResult next = chunks.Count > 0 ? fetch.BeginInvoke(chunks[0], null, null) : null;
+                    if (chunks.Count > 0) next = fetch.BeginInvoke(chunks[0], null, null);
                     for (int i = 0; i < chunks.Count; i++)
                     {
-                        Pcm pcm = fetch.EndInvoke(next);                      // chunk i da san sang
+                        IAsyncResult curAr = next;
+                        next = null;
+                        Pcm pcm = fetch.EndInvoke(curAr);                      // chunk i da san sang
                         if (g != Gen) return;
                         next = (i + 1 < chunks.Count) ? fetch.BeginInvoke(chunks[i + 1], null, null) : null;   // tai truoc chunk ke tiep
                         PlayPcm(pcm, g);
@@ -1133,6 +1135,14 @@ try {
                     }
                 }
                 catch (Exception ex) { err = ex.Message; }
+                finally
+                {
+                    if (next != null)
+                    {
+                        IAsyncResult orphan = next;
+                        ThreadPool.QueueUserWorkItem(delegate { try { fetch.EndInvoke(orphan); } catch { } });
+                    }
+                }
                 if (g == Gen && done != null) done(err);
             });
         }
@@ -1439,11 +1449,13 @@ try {
             userMoved = true;
         }
         void DragEnd() { dragging = false; }
+        public void ResetDrag() { dragging = false; }
         void HookDrag(Control c)
         {
             c.MouseDown += delegate(object o, MouseEventArgs e) { if (e.Button == MouseButtons.Left) DragStart(); };
             c.MouseMove += delegate { DragMove(); };
             c.MouseUp += delegate { DragEnd(); };
+            c.MouseCaptureChanged += delegate { DragEnd(); };
         }
         public bool MenuOpen;
         public Action OpenSettings;
@@ -1492,7 +1504,7 @@ try {
         protected override void OnVisibleChanged(EventArgs e)
         {
             base.OnVisibleChanged(e);
-            if (!Visible) StopSpeak();
+            if (!Visible) { StopSpeak(); dragging = false; }
         }
 
         public PopupForm()
@@ -1505,7 +1517,7 @@ try {
 
             header = new HeaderBar();
             header.SetBounds(1, 1, Width - 2, HeaderBar.H);
-            header.TabClicked = delegate(string id) { cur = id; Cfg.S.DefaultService = id; header.Selected = cur; header.Invalidate(); Run(); };
+            header.TabClicked = delegate(string id) { cur = id; Cfg.S.DefaultService = id; Cfg.Save(); header.Selected = cur; header.Invalidate(); Run(); };
             header.CopyClicked = delegate { CopyAll(); };
             header.CloseClicked = delegate { Hide(); };
             header.SettingsClicked = delegate { if (OpenSettings != null) OpenSettings(); };
@@ -1833,7 +1845,7 @@ try {
             def.Click += delegate { Cfg.S.Primary = target.Code; Cfg.Save(); };
             m.Items.Add(def);
             MenuOpen = true;
-            m.Closed += delegate { MenuOpen = false; };
+            m.Closed += delegate { MenuOpen = false; BeginInvoke(new Action(delegate { m.Dispose(); })); };
             m.Show(footLang.PointToScreen(new Point(0, footLang.Height)));
         }
 
@@ -1986,6 +1998,7 @@ try {
                 mi.Click += delegate { SelectedId = cur.Id; Invalidate(); };
                 m.Items.Add(mi);
             }
+            m.Closed += delegate { BeginInvoke(new Action(delegate { m.Dispose(); })); };
             m.Show(PointToScreen(new Point(0, Height + 2)));
             base.OnClick(e);
         }
@@ -2295,7 +2308,9 @@ try {
             thumb.BackColor = Theme.Dark ? Color.FromArgb(96, 96, 108) : Color.FromArgb(190, 193, 202);
             int tw = Dpi.S(4);
             thumb.SetBounds(host.Width - Dpi.S(9), ty, tw, th);
+            Region old = thumb.Region;
             using (GraphicsPath gp = Gfx.RR(new Rectangle(0, 0, tw, th), tw / 2)) thumb.Region = new Region(gp);
+            if (old != null) old.Dispose();
             thumb.Visible = true;
             thumb.BringToFront();
         }
@@ -2377,7 +2392,9 @@ try {
     {
         NotifyIcon tray; Form ui; PopupForm popup; IconForm icon; HotWin hot;
         IntPtr hook = IntPtr.Zero; Native.HookProc proc;
-        bool enabled = true, busy, inSettings, busyOcr;
+        bool enabled = true, inSettings, busyOcr;
+        volatile bool busy;
+        int busyTick, captureGen;
         Point downPt, lastUpPt; int lastUpTime; bool downOk = true;
         int lastHookTick, ownPid; string moduleName;
         System.Windows.Forms.Timer wd; Point wdPos;
@@ -2441,6 +2458,33 @@ try {
                 }
             };
             wd.Start();
+            SystemEvents.PowerModeChanged += OnPowerMode;
+            SystemEvents.SessionSwitch += OnSessionSwitch;
+        }
+
+        void OnPowerMode(object s, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == PowerModes.Resume) ResetStateAndHook();
+        }
+
+        void OnSessionSwitch(object s, SessionSwitchEventArgs e)
+        {
+            if (e.Reason == SessionSwitchReason.SessionUnlock) ResetStateAndHook();
+        }
+
+        void ResetStateAndHook()
+        {
+            try
+            {
+                ui.BeginInvoke(new Action(delegate
+                {
+                    popup.ResetDrag();
+                    popup.MenuOpen = false;
+                    busy = false;
+                    InstallHook();
+                }));
+            }
+            catch { }
         }
 
         static GraphicsPath Bubble(Rectangle r, int rad, Point t1, Point t2, Point t3)
@@ -2494,6 +2538,10 @@ try {
 
         void ExitApp()
         {
+            SystemEvents.PowerModeChanged -= OnPowerMode;
+            SystemEvents.SessionSwitch -= OnSessionSwitch;
+            Tts.Stop();
+            if (wd != null) { wd.Stop(); wd.Dispose(); }
             if (hook != IntPtr.Zero) { Native.UnhookWindowsHookEx(hook); hook = IntPtr.Zero; }
             Native.UnregisterHotKey(hot.Handle, 1);
             Native.UnregisterHotKey(hot.Handle, 2);
@@ -2525,6 +2573,7 @@ try {
                             Point p = new Point(ms.pt.x, ms.pt.y);
                             int tm = unchecked((int)ms.time);
                             bool down = (msg == 0x0201);
+                            if (down && popup.Dragging) popup.ResetDrag();
                             bool menu = popup.MenuOpen || popup.Dragging;
                             try
                             {
@@ -2575,7 +2624,8 @@ try {
                 if (cls == "ConsoleWindowClass" || cls == "CASCADIA_HOSTING_WINDOW_CLASS") return true;
                 uint pid; Native.GetWindowThreadProcessId(fg, out pid);
                 if (pid == (uint)ownPid) return true;
-                string name = Process.GetProcessById((int)pid).ProcessName;
+                string name;
+                using (Process p = Process.GetProcessById((int)pid)) name = p.ProcessName;
                 foreach (string x in Cfg.S.IgnoreProcs.Split(','))
                 {
                     string y = x.Trim();
@@ -2589,15 +2639,19 @@ try {
 
         void StartCapture(Point pt, bool hotkey)
         {
+            if (busy && unchecked(Environment.TickCount - busyTick) > 4000) busy = false;
             if (busy || inSettings) return;
             if (!hotkey && !downOk) return;
             if (!hotkey && Cfg.S.IBeamOnly && !Native.IsIBeam()) return;
             if (IgnoredWindow()) return;
             busy = true;
+            busyTick = Environment.TickCount;
+            int g = Interlocked.Increment(ref captureGen);
             var th = new Thread(delegate()
             {
                 string txt = null;
                 try { txt = Grabber.Grab(hotkey); } catch { }
+                if (Thread.VolatileRead(ref captureGen) != g) return;
                 busy = false;
                 if (!Util.Empty(txt))
                 {
@@ -2687,7 +2741,8 @@ try {
             {
                 if (!created) return;
                 try { Native.SetProcessDPIAware(); } catch { }
-                try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)(3072 | 768 | 192); } catch { }
+                try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { }
+                ServicePointManager.DefaultConnectionLimit = 20;
                 ServicePointManager.Expect100Continue = false;
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
